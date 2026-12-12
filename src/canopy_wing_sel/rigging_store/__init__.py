@@ -1,13 +1,14 @@
 """SQLite WAL rigging ledger, idempotent receipts, optimistic locks, and shard rollback."""
 
 from .contracts import (
-    BatchReceiptRecord, CheckpointRow, OptimisticLockConflict,
-    RetractionResult, SafetyRuleRow, ShardLedgerEntry, StoreOverview,
+    BatchAssemblyRow, BatchReceiptRecord, CheckpointRow, OptimisticLockConflict,
+    RetractionResult, SafetyRuleRow, ShardLedgerEntry, StoreOverview, UnknownRuleGenerationError,
 )
-from .service import RiggingLedgerStore
+from .service import BATCH_STATUS_PENDING, BATCH_STATUS_SETTLED, RiggingLedgerStore
 
 __all__ = [
-    "BatchReceiptRecord", "CheckpointRow", "OptimisticLockConflict",
+    "BATCH_STATUS_PENDING", "BATCH_STATUS_SETTLED",
+    "BatchAssemblyRow", "BatchReceiptRecord", "CheckpointRow", "OptimisticLockConflict",
     "RetractionResult", "RiggingLedgerStore", "SafetyRuleRow",
-    "ShardLedgerEntry", "StoreOverview",
+    "ShardLedgerEntry", "StoreOverview", "UnknownRuleGenerationError",
 ]

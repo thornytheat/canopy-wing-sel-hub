@@ -184,6 +184,106 @@ class TestApiAndCli(unittest.TestCase):
         self.assertEqual(payload["retraction"]["retracted_entries"], 1)
         self.assertEqual(payload["retraction"]["restored_from_checkpoint_id"], 1)
 
+    def test_rank_endpoint_rejects_unregistered_rule_gen(self) -> None:
+        code, err = _http_json(
+            f"{self._base}/dropzone/canopies/rank",
+            method="POST",
+            body={
+                "batch_id": "http-rogue-rule",
+                "rule_gen": "dz-safety-2099-rogue",
+                "apply_training_step": True,
+                "records": [
+                    {
+                        "sortie_id": "ROGUE-1",
+                        "dropzone_code": "DZ-NORTH",
+                        "shard_id": "SHARD-ROGUE",
+                        "slot_seq": 1,
+                        "timestamp_sec": BASE_WINDOW_START + 5,
+                        "canopy_sku": "SAB-150",
+                        "exit_weight_lb": 198.0,
+                        "canopy_area_sqft": 150.0,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(code, 409)
+        self.assertEqual(err["error"], "unregistered_rule_gen")
+        _, health = _http_json(f"{self._base}/healthz")
+        self.assertEqual(health["checkpoint_version"], 1)
+
+    def test_rank_endpoint_split_delivery_settles_once_complete(self) -> None:
+        shard_a = [
+            {
+                "sortie_id": "SPLIT-1",
+                "dropzone_code": "DZ-NORTH",
+                "shard_id": "SHARD-SPLIT-A",
+                "slot_seq": 1,
+                "timestamp_sec": BASE_WINDOW_START + 10,
+                "canopy_sku": "SAB-150",
+                "jumper_tier": "LICENSE_B",
+                "jump_count": 210,
+                "exit_weight_lb": 198.0,
+                "canopy_area_sqft": 150.0,
+                "aspect_ratio": 2.48,
+                "surface_wind_kt": 8.0,
+                "surface_gust_kt": 12.0,
+                "aloft_shear_kt": 5.0,
+                "target_preference": 0.85,
+            }
+        ]
+        shard_b = [
+            {
+                "sortie_id": "SPLIT-2",
+                "dropzone_code": "DZ-COAST",
+                "shard_id": "SHARD-SPLIT-B",
+                "slot_seq": 2,
+                "timestamp_sec": BASE_WINDOW_START + 20,
+                "canopy_sku": "KAT-120",
+                "jumper_tier": "LICENSE_D",
+                "jump_count": 460,
+                "exit_weight_lb": 208.0,
+                "canopy_area_sqft": 120.0,
+                "aspect_ratio": 2.66,
+                "surface_wind_kt": 9.0,
+                "surface_gust_kt": 13.0,
+                "aloft_shear_kt": 6.0,
+                "target_preference": 0.95,
+            }
+        ]
+        base_body = {
+            "batch_id": "http-split-1",
+            "window_start_sec": BASE_WINDOW_START,
+            "window_end_sec": BASE_WINDOW_END,
+            "microbatch_size": 2,
+            "apply_training_step": True,
+            "expected_shard_ids": ["SHARD-SPLIT-A", "SHARD-SPLIT-B"],
+        }
+        code1, res1 = _http_json(
+            f"{self._base}/dropzone/canopies/rank", method="POST", body={**base_body, "records": shard_b},
+        )
+        self.assertEqual(code1, 200)
+        self.assertFalse(res1["settled"])
+        self.assertEqual(res1["missing_shard_ids"], ["SHARD-SPLIT-A"])
+
+        code2, res2 = _http_json(
+            f"{self._base}/dropzone/canopies/rank", method="POST", body={**base_body, "records": shard_a},
+        )
+        self.assertEqual(code2, 200)
+        self.assertTrue(res2["settled"])
+        self.assertEqual(res2["checkpoint_version"], 2)
+
+        code3, res3 = _http_json(
+            f"{self._base}/dropzone/canopies/rank", method="POST", body={**base_body, "records": shard_a},
+        )
+        self.assertEqual(code3, 200)
+        self.assertTrue(res3["idempotent_replay"])
+        self.assertEqual(res3["checkpoint_version"], 2)
+
+        _, rigging = _http_json(f"{self._base}/dropzone/rigging")
+        self.assertEqual(rigging["overview"]["total_receipts"], 1)
+        self.assertEqual(rigging["overview"]["settled_batches"], ["http-split-1"])
+        self.assertEqual(rigging["open_batches"], [])
+
     def test_cli_demo_and_bench_subcommands(self) -> None:
         buf_demo = io.StringIO()
         with contextlib.redirect_stdout(buf_demo):

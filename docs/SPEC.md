@@ -68,13 +68,24 @@
   "rule_gen": "dz-safety-2026-r1",
   "microbatch_size": 4,
   "apply_training_step": false,
+  "expected_shard_ids": ["SHARD-N1", "SHARD-C2", "SHARD-V3"],
   "records": [ ... ]
 }
 ```
-响应体返回 `batch_id`、`idempotent_replay`、`rule_gen`、`window_clipped_count`、`padding_dropped_count`、`aggregate`、`fence_summary`、`ranked_candidates` 与 `checkpoint_version`。重复提交相同 `batch_id` 与负载摘要时直接命中幂等回执，不重复累加权重。
+同一轮测风允许以多个微批、多个空域分片、乱序或重启后分次送达同一 `batch_id`：
+
+- 首次送达的记录决定该批次的放行时间窗、`microbatch_size`、`apply_training_step` 与请求的 `rule_gen`；
+- 每次送达按规范键合并、按分片覆盖，响应中给出 `status`（`PENDING`/`SETTLED`）、`settled`、`received_shard_ids` 与 `missing_shard_ids`；
+- 当 `expected_shard_ids` 中的分片全部收齐（未提供时以已到达分片集合为准）时，系统立即在**同一记账事务**内重算整批、训练并结账；
+- 结账时系统裁定规则代次：请求的 `rule_gen` 必须已在账本登记；若期间发生并发换版，则以账本当前激活代次结账，保证放行裁决、围栏策略与训练快照同属一版已登记规则；
+- 结账结果与整批一次性送达完全一致（校准剖面、聚合矩、围栏计数、排序分数与训练步审计逐字段相等）；
+- 已结账批次只接受“所发记录均已包含于该批且训练/微批/窗口/规则参数一致”的重放；其它内容返回 `409`；未登记规则代次返回 `409 unregistered_rule_gen`；
+- 未能落账时（并发写冲突），内存中的未提交训练步被丢弃，下一批从最后一次成功快照起算。
+
+响应体返回 `batch_id`、`status`、`settled`、`idempotent_replay`、`rule_gen`、`window_clipped_count`、`padding_dropped_count`、`aggregate`、`fence_summary`、`ranked_candidates` 与 `checkpoint_version`。重复提交相同 `batch_id` 与负载摘要时直接命中幂等回执，不重复累加权重。
 
 ### `GET /dropzone/rigging`
-返回当前安全规则列表、激活权重检查点、已提交批次数量及活跃/已撤回空域分片账本。
+返回当前安全规则列表、激活权重检查点、已提交批次数量、活跃/已撤回空域分片账本、未收齐批次（`open_batches`）与已结账批次（`settled_batches`）。
 
 ### `POST /dropzone/shards/retract`
 请求体：`{"shard_id": "SHARD-COAST-02", "reason": "late_anemometer_recalibration"}`。返回撤回状态、恢复后的检查点版本与是否幂等重入。
@@ -86,7 +97,7 @@
 
 - `python3 -m canopy_wing_sel demo`：运行多空域演示批次并打印 JSON 精排与围栏摘要。
 - `python3 -m canopy_wing_sel bench --loads 600 --batch-size 40`：执行 `O(N)` 吞吐与 `tracemalloc` 内存基准，输出包含 `records_processed`、`elapsed_sec`、`throughput_rps`、`p95_ms`、`peak_kb` 的 JSON。
-- `python3 -m canopy_wing_sel fault-replay`：执行五态等价对拍（单条/微批/全批/乱序/分片）、大偏移抵消验证、尖峰隔离与长尾保留验证、换版清零及迟到分片撤回回演，全部通过退出码为 `0`。
+- `python3 -m canopy_wing_sel fault-replay`：执行五态等价对拍（单条/微批/全批/乱序/分片）、大偏移抵消验证、尖峰隔离与长尾保留验证、换版清零、迟到分片撤回回演，以及批次生命周期验证（分片分次送达、重启续跑、未登记规则拒绝、并发换版单代结账、写账冲突后回退到最后成功快照），全部通过退出码为 `0`。
 - `python3 -m canopy_wing_sel serve --host 0.0.0.0 --port 8080 --db ./rigging.sqlite3`：启动 `ThreadingHTTPServer`。
 
 ## 4. 后续兼容演进约定

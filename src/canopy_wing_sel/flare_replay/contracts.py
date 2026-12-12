@@ -88,6 +88,32 @@ class BenchmarkMetrics:
 
 
 @dataclass(frozen=True)
+class BatchLifecycleReport:
+    """Verification of split delivery, restart resume, rule adjudication, and write-conflict reset."""
+
+    split_delivery_matches_whole_batch: bool
+    restart_resume_matches_whole_batch: bool
+    unregistered_rule_rejected: bool
+    settlement_rule_single_generation: bool
+    write_conflict_restarts_from_last_success: bool
+
+    @property
+    def passed(self) -> bool:
+        return all((
+            self.split_delivery_matches_whole_batch,
+            self.restart_resume_matches_whole_batch,
+            self.unregistered_rule_rejected,
+            self.settlement_rule_single_generation,
+            self.write_conflict_restarts_from_last_success,
+        ))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["passed"] = self.passed
+        return data
+
+
+@dataclass(frozen=True)
 class FaultReplaySummary:
     """End-to-end verification bundle covering all numerical and state invariants."""
 
@@ -99,6 +125,7 @@ class FaultReplaySummary:
     rule_switch_cleared_buffer: bool
     optimistic_lock_rejected_stale: bool
     shard_retraction_restored_checkpoint: bool
+    batch_lifecycle: BatchLifecycleReport
     all_passed: bool
 
     def to_dict(self) -> dict[str, Any]:
@@ -111,5 +138,6 @@ class FaultReplaySummary:
             "rule_switch_cleared_buffer": self.rule_switch_cleared_buffer,
             "optimistic_lock_rejected_stale": self.optimistic_lock_rejected_stale,
             "shard_retraction_restored_checkpoint": self.shard_retraction_restored_checkpoint,
+            "batch_lifecycle": self.batch_lifecycle.to_dict(),
             "all_passed": self.all_passed,
         }

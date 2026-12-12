@@ -9,7 +9,7 @@ from typing import Any, Callable, Tuple
 from urllib.parse import urlparse
 
 from canopy_wing_sel.pipeline import DropzoneSelectionPipeline
-from canopy_wing_sel.rigging_store.contracts import OptimisticLockConflict
+from canopy_wing_sel.rigging_store.contracts import OptimisticLockConflict, UnknownRuleGenerationError
 from canopy_wing_sel.wind_rescale.contracts import ProfileRevisionError
 from canopy_wing_sel.wing_ranker.contracts import RuleGenerationMismatchError
 
@@ -76,6 +76,8 @@ class DropzoneRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, payload)
         except OptimisticLockConflict as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": "optimistic_lock_conflict", "detail": str(exc)})
+        except UnknownRuleGenerationError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": "unregistered_rule_gen", "detail": str(exc)})
         except (ValueError, KeyError, ProfileRevisionError, RuleGenerationMismatchError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(exc)})
         except Exception as exc:  # pragma: no cover - defensive fallback
@@ -111,6 +113,10 @@ class DropzoneRequestHandler(BaseHTTPRequestHandler):
         batch_id = str(body.get("batch_id", "")).strip()
         if not batch_id:
             raise ValueError("Field 'batch_id' is required")
+        expected = body.get("expected_shard_ids")
+        if expected is not None:
+            if not isinstance(expected, list) or not all(isinstance(item, str) for item in expected):
+                raise ValueError("Field 'expected_shard_ids' must be a JSON list of shard ids")
         result = self.server.pipeline.rank_batch(
             records=records,
             batch_id=batch_id,
@@ -119,6 +125,7 @@ class DropzoneRequestHandler(BaseHTTPRequestHandler):
             rule_gen=body.get("rule_gen"),
             microbatch_size=int(body.get("microbatch_size", 8)),
             apply_training_step=bool(body.get("apply_training_step", False)),
+            expected_shard_ids=expected,
         )
         return HTTPStatus.OK, result
 

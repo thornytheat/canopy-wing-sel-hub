@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
@@ -13,7 +14,7 @@ from canopy_wing_sel.gust_fence.contracts import GustEnvelopePolicy
 from canopy_wing_sel.wing_ranker.contracts import RankerHyperParams
 
 from .contracts import (
-    BatchReceiptRecord, CheckpointRow, OptimisticLockConflict,
+    BatchAssemblyRow, BatchReceiptRecord, CheckpointRow, OptimisticLockConflict,
     RetractionResult, SafetyRuleRow, StoreOverview,
 )
 
@@ -33,7 +34,19 @@ SCHEMA_SQL = (
     "id INTEGER PRIMARY KEY AUTOINCREMENT, shard_id TEXT NOT NULL, batch_id TEXT NOT NULL, "
     "status TEXT NOT NULL, pre_checkpoint_id INTEGER NOT NULL, post_checkpoint_id INTEGER NOT NULL, "
     "retract_reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, UNIQUE(shard_id, batch_id));"
+    "CREATE TABLE IF NOT EXISTS batch_assemblies ("
+    "batch_id TEXT PRIMARY KEY, window_start_sec INTEGER NOT NULL, window_end_sec INTEGER NOT NULL, "
+    "window_unbounded INTEGER NOT NULL DEFAULT 0, microbatch_size INTEGER NOT NULL, "
+    "apply_training_step INTEGER NOT NULL, requested_rule_gen TEXT, shard_ids_json TEXT NOT NULL, "
+    "records_json TEXT NOT NULL, pre_checkpoint_id INTEGER NOT NULL, status TEXT NOT NULL, "
+    "settled_checkpoint_id INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS batch_deliveries ("
+    "batch_id TEXT NOT NULL, delivery_digest TEXT NOT NULL, response_json TEXT NOT NULL, "
+    "created_at INTEGER NOT NULL, PRIMARY KEY (batch_id, delivery_digest));"
 )
+
+BATCH_STATUS_PENDING = "PENDING"
+BATCH_STATUS_SETTLED = "SETTLED"
 
 
 class RiggingLedgerStore:
@@ -52,11 +65,31 @@ class RiggingLedgerStore:
     def _configure_pragmas(self) -> str:
         cur = self._conn.cursor()
         cur.execute("PRAGMA foreign_keys = ON")
+        cur.execute("PRAGMA busy_timeout = 5000")
         if self._db_path != ":memory:":
             mode = cur.execute("PRAGMA journal_mode = WAL").fetchone()[0]
             cur.execute("PRAGMA synchronous = NORMAL")
             return str(mode).lower()
         return str(cur.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+
+    def _begin_immediate(self) -> None:
+        """Take the write lock before any read-modify-write so cross-process writers serialize."""
+        if self._conn.in_transaction:
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+
+    @contextlib.contextmanager
+    def _write_txn(self):
+        """Serialized read-modify-write transaction: acquire the writer lock first, commit or roll back."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.rollback()
+                raise
+            else:
+                self._conn.commit()
 
     def _init_schema_and_seed(self) -> None:
         now, policy, defaults = int(time.time()), GustEnvelopePolicy(), RankerHyperParams()
@@ -85,6 +118,15 @@ class RiggingLedgerStore:
                 raise RuntimeError("No active safety rule found in rigging ledger")
             return self._row_to_rule(row)
 
+    def get_registered_rule(self, rule_gen: str) -> SafetyRuleRow | None:
+        """Return a registered safety rule generation regardless of active status."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM safety_rules WHERE rule_gen = ?", (rule_gen,)).fetchone()
+            return self._row_to_rule(row) if row is not None else None
+
+    def is_rule_registered(self, rule_gen: str) -> bool:
+        return self.get_registered_rule(rule_gen) is not None
+
     def list_safety_rules(self) -> Tuple[SafetyRuleRow, ...]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM safety_rules ORDER BY lock_version ASC, rule_gen ASC").fetchall()
@@ -96,7 +138,7 @@ class RiggingLedgerStore:
     ) -> SafetyRuleRow:
         """Promote a safety rule generation guarded by optimistic lock_version check."""
         now = int(time.time())
-        with self._lock, self._conn:
+        with self._write_txn():
             active = self.get_active_rule()
             if active.lock_version != expected_version:
                 raise OptimisticLockConflict(f"Safety rule lock conflict: expected {expected_version}, current {active.lock_version}")
@@ -139,7 +181,7 @@ class RiggingLedgerStore:
     ) -> CheckpointRow:
         """Persist a new ranker checkpoint enforcing optimistic lock_version check."""
         now = int(time.time())
-        with self._lock, self._conn:
+        with self._write_txn():
             latest = self.get_latest_checkpoint()
             if latest.lock_version != expected_version:
                 raise OptimisticLockConflict(f"Checkpoint lock conflict: expected {expected_version}, current {latest.lock_version}")
@@ -171,7 +213,7 @@ class RiggingLedgerStore:
     ) -> Tuple[dict[str, Any], bool]:
         """Atomically store idempotent batch receipt and shard ledger rows."""
         now = int(time.time())
-        with self._lock, self._conn:
+        with self._write_txn():
             existing = self.lookup_receipt(batch_id)
             if existing is not None:
                 if existing.payload_digest != payload_digest:
@@ -197,7 +239,7 @@ class RiggingLedgerStore:
     def retract_airspace_shard(self, shard_id: str, reason: str = "late_retraction") -> RetractionResult:
         """Retract a late/anomalous airspace shard and restore pre-shard checkpoint snapshot."""
         now = int(time.time())
-        with self._lock, self._conn:
+        with self._write_txn():
             active_rows = self._conn.execute(
                 "SELECT * FROM shard_ledger WHERE shard_id = ? AND status = 'ACTIVE' ORDER BY id ASC", (shard_id,)
             ).fetchall()
@@ -231,16 +273,262 @@ class RiggingLedgerStore:
             retracted = tuple(str(r["shard_id"]) for r in self._conn.execute(
                 "SELECT DISTINCT shard_id FROM shard_ledger WHERE status='RETRACTED' ORDER BY shard_id ASC"
             ).fetchall())
+            open_batches = tuple(str(r["batch_id"]) for r in self._conn.execute(
+                "SELECT batch_id FROM batch_assemblies WHERE status=? ORDER BY created_at ASC, batch_id ASC",
+                (BATCH_STATUS_PENDING,),
+            ).fetchall())
+            settled_batches = tuple(str(r["batch_id"]) for r in self._conn.execute(
+                "SELECT batch_id FROM batch_assemblies WHERE status=? ORDER BY created_at ASC, batch_id ASC",
+                (BATCH_STATUS_SETTLED,),
+            ).fetchall())
             return StoreOverview(
                 self._db_path, self._journal_mode, self.get_active_rule(),
                 self.get_latest_checkpoint(), receipts_cnt, active, retracted,
+                open_batches, settled_batches,
             )
+
+    # ------------------------------------------------------------------ #
+    # Multi-delivery batch assembly and prompt settlement
+    # ------------------------------------------------------------------ #
+
+    def get_batch_assembly(self, batch_id: str) -> BatchAssemblyRow | None:
+        """Return persisted assembly state for a batch that may arrive in parts."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM batch_assemblies WHERE batch_id = ?", (batch_id,)).fetchone()
+            return self._row_to_assembly(row) if row is not None else None
+
+    def list_open_batch_assemblies(self) -> Tuple[BatchAssemblyRow, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM batch_assemblies WHERE status=? ORDER BY created_at ASC, batch_id ASC",
+                (BATCH_STATUS_PENDING,),
+            ).fetchall()
+            return tuple(self._row_to_assembly(r) for r in rows)
+
+    def lookup_delivery(self, batch_id: str, delivery_digest: str) -> str | None:
+        """Return cached response JSON for one already-seen delivery payload."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response_json FROM batch_deliveries WHERE batch_id = ? AND delivery_digest = ?",
+                (batch_id, delivery_digest),
+            ).fetchone()
+            return str(row["response_json"]) if row is not None else None
+
+    def stage_batch_delivery(
+        self,
+        batch_id: str,
+        window_start_sec: int,
+        window_end_sec: int,
+        window_unbounded: bool,
+        microbatch_size: int,
+        apply_training_step: bool,
+        requested_rule_gen: str | None,
+        expected_shard_ids: Sequence[str],
+        records: Sequence[Mapping[str, Any]],
+        record_keys: Sequence[Sequence[Any]],
+        delivery_digest: str,
+        response_payload: Mapping[str, Any],
+    ) -> tuple[BatchAssemblyRow, dict[str, Any], bool]:
+        """Atomically merge one delivery into its batch assembly (per-shard replace semantics).
+
+        Returns the persisted assembly, the response to emit, and whether the delivery is a replay.
+        """
+        now = int(time.time())
+        with self._write_txn():
+            existing = self.get_batch_assembly(batch_id)
+            if existing is not None and existing.status == BATCH_STATUS_SETTLED:
+                # Another process settled this batch while our delivery was in flight; never
+                # regress a settled assembly back to PENDING, just hand back the receipt.
+                receipt = self.lookup_receipt(batch_id)
+                if receipt is not None:
+                    replay = json.loads(receipt.response_json)
+                    replay["idempotent_replay"] = True
+                    return existing, replay, True
+                raise OptimisticLockConflict(f"Batch '{batch_id}' was settled concurrently")
+            cached = self.lookup_delivery(batch_id, delivery_digest)
+            if cached is not None:
+                replay = json.loads(cached)
+                replay["idempotent_replay"] = True
+                complete_pending = (
+                    existing is not None
+                    and existing.status == BATCH_STATUS_PENDING
+                    and not existing.missing_shards()
+                )
+                if not complete_pending:
+                    # Genuine replay: either still short of shards, or already settled.
+                    return self._require_assembly(batch_id), replay, True
+                # Previously staged but never settled (e.g. a lost settlement race): fall
+                # through so the caller can retry settlement with the same delivery payload.
+
+            entries: dict[tuple[str, str, str, int], dict[str, Any]] = {}
+            if existing is not None:
+                for entry in json.loads(existing.records_json):
+                    key = entry["key"]
+                    entries[(str(key[0]), str(key[1]), str(key[2]), int(key[3]))] = entry
+                expected = set(existing.requested_shards())
+            else:
+                expected = set()
+            expected |= {str(s) for s in expected_shard_ids}
+
+            for key, record in zip(record_keys, records):
+                canonical = (str(key[0]), str(key[1]), str(key[2]), int(key[3]))
+                entries[canonical] = {
+                    "key": [canonical[0], canonical[1], canonical[2], canonical[3]],
+                    "record": dict(record),
+                }
+
+            ordered = [entries[key] for key in sorted(entries)]
+            shard_ids = sorted(expected)
+            if existing is None:
+                pre_ckpt_id = self.get_latest_checkpoint().checkpoint_id
+                self._conn.execute(
+                    "INSERT INTO batch_assemblies (batch_id, window_start_sec, window_end_sec, window_unbounded, "
+                    "microbatch_size, apply_training_step, requested_rule_gen, shard_ids_json, records_json, "
+                    "pre_checkpoint_id, status, settled_checkpoint_id, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                    (
+                        batch_id, int(window_start_sec), int(window_end_sec), int(bool(window_unbounded)),
+                        int(microbatch_size), int(bool(apply_training_step)), requested_rule_gen,
+                        json.dumps(shard_ids), json.dumps(ordered), int(pre_ckpt_id),
+                        BATCH_STATUS_PENDING, now, now,
+                    ),
+                )
+            else:
+                # The first delivery defines the release window and training flags of the batch.
+                merged_rule_gen = requested_rule_gen if requested_rule_gen is not None else existing.requested_rule_gen
+                self._conn.execute(
+                    "UPDATE batch_assemblies SET requested_rule_gen=?, shard_ids_json=?, records_json=?, "
+                    "status=?, updated_at=? WHERE batch_id=?",
+                    (
+                        merged_rule_gen, json.dumps(shard_ids), json.dumps(ordered),
+                        BATCH_STATUS_PENDING, now, batch_id,
+                    ),
+                )
+
+            payload = dict(response_payload)
+            payload.setdefault("batch_id", batch_id)
+            payload["status"] = BATCH_STATUS_PENDING
+            payload["settled"] = False
+            serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO batch_deliveries VALUES (?, ?, ?, ?)",
+                (batch_id, delivery_digest, serialized, now),
+            )
+            assembly = self._require_assembly(batch_id)
+            payload["missing_shard_ids"] = list(assembly.missing_shards())
+            payload["received_shard_ids"] = sorted({str(r.get("shard_id", "")) for r in assembly.records()})
+            return assembly, payload, False
+
+    def discard_batch_assembly(self, batch_id: str) -> None:
+        """Drop an unsettled assembly, e.g. when the caller abandons a partial round."""
+        with self._write_txn():
+            self._conn.execute(
+                "DELETE FROM batch_assemblies WHERE batch_id = ? AND status = ?",
+                (batch_id, BATCH_STATUS_PENDING),
+            )
+
+    def settle_batch(
+        self,
+        batch_id: str,
+        payload_digest: str,
+        rule_gen: str,
+        response_payload: Mapping[str, Any],
+        shard_ids: Sequence[str],
+        expected_checkpoint_id: int,
+        checkpoint: tuple[Sequence[float], float, int, str] | None,
+    ) -> tuple[dict[str, Any], bool, CheckpointRow]:
+        """Atomically settle a fully received batch under one registered rule generation.
+
+        The release verdict, training snapshot, idempotent receipt and shard ledger rows are
+        written in a single transaction. A stale ``expected_checkpoint_id`` aborts the whole
+        transaction with :class:`OptimisticLockConflict` leaving no partial state behind.
+        """
+        now = int(time.time())
+        with self._write_txn():
+            existing = self.lookup_receipt(batch_id)
+            if existing is not None:
+                if existing.payload_digest != payload_digest:
+                    raise OptimisticLockConflict(f"Idempotency key '{batch_id}' reused with mismatched digest")
+                cached = json.loads(existing.response_json)
+                cached["idempotent_replay"] = True
+                return cached, True, self.get_latest_checkpoint()
+            registered = self.get_registered_rule(rule_gen)
+            if registered is None:
+                raise ValueError(f"Safety rule generation '{rule_gen}' is not registered in the rigging ledger")
+            latest = self.get_latest_checkpoint()
+            if latest.checkpoint_id != int(expected_checkpoint_id):
+                raise OptimisticLockConflict(
+                    f"Batch settlement conflict: base checkpoint {expected_checkpoint_id} is stale, "
+                    f"latest {latest.checkpoint_id}"
+                )
+
+            if checkpoint is not None:
+                weights, bias, step_count, source_tag = checkpoint
+                next_ver = latest.lock_version + 1
+                try:
+                    cur = self._conn.execute(
+                        "INSERT INTO ranker_checkpoints (rule_gen, weights_json, bias, step_count, lock_version, "
+                        "source_tag, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            rule_gen, json.dumps([float(w) for w in weights]), float(bias),
+                            int(step_count), next_ver, source_tag, now,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise OptimisticLockConflict(f"Checkpoint version {next_ver} written concurrently") from exc
+                post_row = self.get_checkpoint_by_id(int(cur.lastrowid))
+                if post_row is None:  # pragma: no cover - defensive
+                    raise RuntimeError("Newly inserted checkpoint disappeared from the ledger")
+            else:
+                post_row = latest
+
+            payload = dict(response_payload)
+            payload["rule_gen"] = rule_gen
+            payload["status"] = BATCH_STATUS_SETTLED
+            payload["settled"] = True
+            payload["idempotent_replay"] = False
+            payload["checkpoint_version"] = post_row.lock_version
+            payload["checkpoint_id"] = post_row.checkpoint_id
+            serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            self._conn.execute(
+                "INSERT INTO batch_receipts VALUES (?, ?, ?, ?, ?, ?)",
+                (batch_id, payload_digest, rule_gen, post_row.checkpoint_id, serialized, now),
+            )
+            for shard_id in sorted(set(shard_ids)):
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO shard_ledger (shard_id, batch_id, status, pre_checkpoint_id, "
+                    "post_checkpoint_id, retract_reason, updated_at) VALUES (?, ?, 'ACTIVE', ?, ?, '', ?)",
+                    (shard_id, batch_id, latest.checkpoint_id, post_row.checkpoint_id, now),
+                )
+            self._conn.execute(
+                "UPDATE batch_assemblies SET status=?, settled_checkpoint_id=?, updated_at=? WHERE batch_id=?",
+                (BATCH_STATUS_SETTLED, post_row.checkpoint_id, now, batch_id),
+            )
+            return payload, False, post_row
+
+    def _require_assembly(self, batch_id: str) -> BatchAssemblyRow:
+        assembly = self.get_batch_assembly(batch_id)
+        if assembly is None:
+            raise RuntimeError(f"Batch assembly '{batch_id}' vanished during staging")
+        return assembly
 
     @staticmethod
     def _row_to_rule(row: sqlite3.Row) -> SafetyRuleRow:
         return SafetyRuleRow(
             str(row["rule_gen"]), float(row["student_max_gust_kt"]), float(row["licensed_max_gust_kt"]),
             float(row["pro_swoop_max_gust_kt"]), int(row["lock_version"]), bool(row["is_active"]), int(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_assembly(row: sqlite3.Row) -> BatchAssemblyRow:
+        return BatchAssemblyRow(
+            str(row["batch_id"]), int(row["window_start_sec"]), int(row["window_end_sec"]),
+            bool(row["window_unbounded"]), int(row["microbatch_size"]), bool(row["apply_training_step"]),
+            (str(row["requested_rule_gen"]) if row["requested_rule_gen"] is not None else None),
+            str(row["shard_ids_json"]), str(row["records_json"]), int(row["pre_checkpoint_id"]),
+            str(row["status"]),
+            (int(row["settled_checkpoint_id"]) if row["settled_checkpoint_id"] is not None else None),
+            int(row["created_at"]), int(row["updated_at"]),
         )
 
     @staticmethod

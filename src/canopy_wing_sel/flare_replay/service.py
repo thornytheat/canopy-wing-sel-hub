@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import time
@@ -17,13 +18,15 @@ from canopy_wing_sel.gust_fence.contracts import (
     CLEARANCE_PRESERVED_TAIL, CLEARANCE_QUARANTINED, GustEnvelopePolicy,
 )
 from canopy_wing_sel.gust_fence.service import evaluate_batch_fence
-from canopy_wing_sel.rigging_store.contracts import OptimisticLockConflict
+from canopy_wing_sel.pipeline import DropzoneSelectionPipeline
+from canopy_wing_sel.rigging_store.contracts import OptimisticLockConflict, UnknownRuleGenerationError
 from canopy_wing_sel.rigging_store.service import RiggingLedgerStore
 from canopy_wing_sel.wind_rescale.service import fit_wind_profile, rescale_slot_batch
 from canopy_wing_sel.wing_ranker.service import CanopyRankerEngine
 
 from .contracts import (
-    BenchmarkMetrics, FaultReplaySummary, FiveStateParityReport, ModeRunDigest, PrePostReconciliation,
+    BatchLifecycleReport, BenchmarkMetrics, FaultReplaySummary, FiveStateParityReport,
+    ModeRunDigest, PrePostReconciliation,
 )
 
 BASE_WINDOW_START = 1700000000
@@ -169,6 +172,209 @@ def run_throughput_benchmark(loads: int = 600, batch_size: int = 40) -> Benchmar
     )
 
 
+def _mode_signature(payload: dict) -> str:
+    return json.dumps(
+        {
+            "rule_gen": payload.get("rule_gen"),
+            "intake": payload.get("intake"),
+            "aggregate": payload.get("aggregate"),
+            "fence_summary": payload.get("fence_summary"),
+            "ranked_candidates": payload.get("ranked_candidates"),
+            "training_step_audit": payload.get("training_step_audit"),
+        },
+        ensure_ascii=False, sort_keys=True,
+    )
+
+
+def _whole_batch_settlement(records: Sequence[CanopySortieRecord]) -> dict:
+    pipeline = DropzoneSelectionPipeline(":memory:")
+    try:
+        return pipeline.rank_batch(
+            records, "lifecycle-whole", BASE_WINDOW_START, BASE_WINDOW_END,
+            microbatch_size=4, apply_training_step=True,
+        )
+    finally:
+        pipeline.close()
+
+
+def run_batch_lifecycle_checks(records: Sequence[CanopySortieRecord] | None = None) -> BatchLifecycleReport:
+    """Verify split delivery, restart resume, rule adjudication, and write-conflict recovery."""
+    import tempfile
+
+    dataset = list(records) if records is not None else generate_synthetic_sorties(count=24, seed=1425)
+    whole = _whole_batch_settlement(dataset)
+    expected_signature = _mode_signature(whole)
+
+    by_shard: dict[str, list[CanopySortieRecord]] = {}
+    for rec in dataset:
+        by_shard.setdefault(rec.shard_id, []).append(rec)
+    all_shards = sorted(by_shard)
+
+    # 1) Same round of wind telemetry delivered shard-by-shard, out of order.
+    split_pipeline = DropzoneSelectionPipeline(":memory:")
+    try:
+        ordered = list(reversed(all_shards))
+        split_result: dict = {}
+        prompt_settlement = False
+        for shard_id in ordered[:-1]:
+            staged = split_pipeline.rank_batch(
+                by_shard[shard_id], "lifecycle-split", BASE_WINDOW_START, BASE_WINDOW_END,
+                microbatch_size=4, apply_training_step=True, expected_shard_ids=all_shards,
+            )
+            if staged.get("settled") or split_pipeline.store.lookup_receipt("lifecycle-split") is not None:
+                prompt_settlement = True
+        split_result = split_pipeline.rank_batch(
+            by_shard[ordered[-1]], "lifecycle-split", BASE_WINDOW_START, BASE_WINDOW_END,
+            microbatch_size=4, apply_training_step=True, expected_shard_ids=all_shards,
+        )
+        split_ok = (
+            not prompt_settlement
+            and split_result.get("settled") is True
+            and _mode_signature(split_result) == expected_signature
+        )
+    finally:
+        split_pipeline.close()
+
+    # 2) Process restart between deliveries resumes from the persisted assembly.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = f"{tmpdir}/resume.sqlite3"
+        first = DropzoneSelectionPipeline(db_path)
+        try:
+            for shard_id in all_shards[:2]:
+                first.rank_batch(
+                    by_shard[shard_id], "lifecycle-resume", BASE_WINDOW_START, BASE_WINDOW_END,
+                    microbatch_size=4, apply_training_step=True, expected_shard_ids=all_shards,
+                )
+            open_before = first.store.get_overview().open_batches
+        finally:
+            first.close()
+        second = DropzoneSelectionPipeline(db_path)
+        try:
+            open_after = second.store.get_overview().open_batches
+            resumed: dict = {}
+            for shard_id in all_shards[2:]:
+                resumed = second.rank_batch(
+                    by_shard[shard_id], "lifecycle-resume", BASE_WINDOW_START, BASE_WINDOW_END,
+                    microbatch_size=4, apply_training_step=True, expected_shard_ids=all_shards,
+                )
+            resume_ok = (
+                open_before == ("lifecycle-resume",) and open_after == open_before
+                and resumed.get("settled") is True
+                and _mode_signature(resumed) == expected_signature
+            )
+        finally:
+            second.close()
+
+    # 3) An unregistered rule generation can never be trained or booked.
+    unregistered_pipeline = DropzoneSelectionPipeline(":memory:")
+    try:
+        try:
+            unregistered_pipeline.rank_batch(
+                dataset, "lifecycle-rogue", rule_gen="dz-safety-2099-rogue",
+                microbatch_size=4, apply_training_step=True,
+            )
+            unregistered_rejected = False
+        except UnknownRuleGenerationError:
+            unregistered_rejected = True
+        base_ckpt = unregistered_pipeline.store.get_latest_checkpoint()
+        unregistered_rejected = unregistered_rejected and (
+            unregistered_pipeline.store.lookup_receipt("lifecycle-rogue") is None
+            and base_ckpt.step_count == 0
+        )
+    finally:
+        unregistered_pipeline.close()
+
+    # 4) A concurrent rule upgrade between staged deliveries settles one registered generation.
+    upgrade_pipeline = DropzoneSelectionPipeline(":memory:")
+    try:
+        upgrade_pipeline.rank_batch(
+            by_shard[all_shards[0]], "lifecycle-upgrade", BASE_WINDOW_START, BASE_WINDOW_END,
+            rule_gen="dz-safety-2026-r1", microbatch_size=4, apply_training_step=True,
+            expected_shard_ids=all_shards,
+        )
+        upgrade_pipeline.upgrade_safety_rule("dz-safety-2026-r2", 12.0, 22.0, 26.0, expected_version=1)
+        upgraded: dict = {}
+        for shard_id in all_shards[1:]:
+            upgraded = upgrade_pipeline.rank_batch(
+                by_shard[shard_id], "lifecycle-upgrade", BASE_WINDOW_START, BASE_WINDOW_END,
+                rule_gen="dz-safety-2026-r1", microbatch_size=4, apply_training_step=True,
+                expected_shard_ids=all_shards,
+            )
+        snapshot_gen = upgrade_pipeline.ranker.snapshot().rule_gen
+        checkpoint_gen = upgrade_pipeline.store.get_latest_checkpoint().rule_gen
+        candidate_gens = {c["rule_gen"] for c in upgraded.get("ranked_candidates", [])}
+        single_generation = (
+            upgraded.get("settled") is True
+            and upgraded.get("rule_gen") == "dz-safety-2026-r2"
+            and snapshot_gen == upgraded.get("rule_gen")
+            and checkpoint_gen == upgraded.get("rule_gen")
+            and candidate_gens == {upgraded.get("rule_gen")}
+        )
+    finally:
+        upgrade_pipeline.close()
+
+    # 5) A lost write race discards the uncommitted step; the next batch restarts from the
+    #    last successfully settled snapshot.
+    conflict_pipeline = DropzoneSelectionPipeline(":memory:")
+    try:
+        original_evaluate = conflict_pipeline._evaluate_assembly
+
+        def race_and_evaluate(assembly, rule_gen, apply_training_step):
+            evaluation = original_evaluate(assembly, rule_gen, apply_training_step)
+            latest = conflict_pipeline.store.get_latest_checkpoint()
+            conflict_pipeline.store.save_checkpoint(
+                latest.rule_gen, (0.9, -0.9, -0.9, 0.9), 1.1, 99, latest.lock_version, "racing-writer",
+            )
+            return evaluation
+
+        conflict_pipeline._evaluate_assembly = race_and_evaluate  # type: ignore[method-assign]
+        conflict_raised = False
+        try:
+            conflict_pipeline.rank_batch(
+                dataset, "lifecycle-conflict", BASE_WINDOW_START, BASE_WINDOW_END,
+                microbatch_size=4, apply_training_step=True,
+            )
+        except OptimisticLockConflict:
+            conflict_raised = True
+        conflict_pipeline._evaluate_assembly = original_evaluate  # type: ignore[method-assign]
+        success = conflict_pipeline.store.get_latest_checkpoint()
+        ranker_after_conflict = conflict_pipeline.ranker.snapshot()
+        followed_success = (
+            ranker_after_conflict.weights == success.weights
+            and ranker_after_conflict.step_count == success.step_count
+            and conflict_pipeline.store.lookup_receipt("lifecycle-conflict") is None
+        )
+        next_batch = conflict_pipeline.rank_batch(
+            dataset, "lifecycle-conflict-next", BASE_WINDOW_START, BASE_WINDOW_END,
+            microbatch_size=4, apply_training_step=True,
+        )
+        reference = DropzoneSelectionPipeline(":memory:")
+        try:
+            fresh = reference.store.get_latest_checkpoint()
+            reference.store.save_checkpoint(
+                success.rule_gen, success.weights, success.bias, success.step_count,
+                fresh.lock_version, "same-start",
+            )
+            expected_next = reference.rank_batch(
+                dataset, "lifecycle-conflict-next", BASE_WINDOW_START, BASE_WINDOW_END,
+                microbatch_size=4, apply_training_step=True,
+            )
+            continued_from_success = _mode_signature(next_batch) == _mode_signature(expected_next)
+        finally:
+            reference.close()
+        conflict_ok = conflict_raised and followed_success and continued_from_success
+    finally:
+        conflict_pipeline.close()
+
+    return BatchLifecycleReport(
+        split_delivery_matches_whole_batch=split_ok,
+        restart_resume_matches_whole_batch=resume_ok,
+        unregistered_rule_rejected=unregistered_rejected,
+        settlement_rule_single_generation=single_generation,
+        write_conflict_restarts_from_last_success=conflict_ok,
+    )
+
+
 def run_full_fault_replay() -> FaultReplaySummary:
     """Execute complete suite of numerical alignment, anomaly, rule-switch, and rollback checks."""
     parity, reconcile = run_five_state_parity(), reconcile_pre_post_batches()
@@ -211,5 +417,12 @@ def run_full_fault_replay() -> FaultReplaySummary:
     finally:
         store.close()
 
-    all_ok = all((parity.passed, reconcile.reconciled, offset_err <= 1e-12, extreme_finite, spike_tail_ok, rule_reset_ok, stale_rejected, retract_ok))
-    return FaultReplaySummary(parity, reconcile, offset_err, extreme_finite, spike_tail_ok, rule_reset_ok, stale_rejected, retract_ok, all_ok)
+    lifecycle = run_batch_lifecycle_checks()
+    all_ok = all((
+        parity.passed, reconcile.reconciled, offset_err <= 1e-12, extreme_finite, spike_tail_ok,
+        rule_reset_ok, stale_rejected, retract_ok, lifecycle.passed,
+    ))
+    return FaultReplaySummary(
+        parity, reconcile, offset_err, extreme_finite, spike_tail_ok, rule_reset_ok,
+        stale_rejected, retract_ok, lifecycle, all_ok,
+    )

@@ -7,6 +7,7 @@ import unittest
 from canopy_wing_sel.flare_replay.service import (
     generate_synthetic_sorties,
     reconcile_pre_post_batches,
+    run_batch_lifecycle_checks,
     run_five_state_parity,
     run_full_fault_replay,
     run_throughput_benchmark,
@@ -40,6 +41,21 @@ class TestFlareReplay(unittest.TestCase):
         self.assertTrue(summary.rule_switch_cleared_buffer)
         self.assertTrue(summary.optimistic_lock_rejected_stale)
         self.assertTrue(summary.shard_retraction_restored_checkpoint)
+        self.assertTrue(summary.batch_lifecycle.passed)
+
+    def test_batch_lifecycle_checks_pass(self) -> None:
+        report = run_batch_lifecycle_checks()
+        self.assertTrue(report.passed)
+        self.assertTrue(report.split_delivery_matches_whole_batch)
+        self.assertTrue(report.restart_resume_matches_whole_batch)
+        self.assertTrue(report.unregistered_rule_rejected)
+        self.assertTrue(report.settlement_rule_single_generation)
+        self.assertTrue(report.write_conflict_restarts_from_last_success)
+
+    def test_benchmark_meets_latency_and_memory_budget(self) -> None:
+        metrics = run_throughput_benchmark(loads=600, batch_size=40)
+        self.assertLessEqual(metrics.p95_ms, 45.0)
+        self.assertLessEqual(metrics.peak_kb, 768.0)
 
     def test_throughput_benchmark_metrics_valid(self) -> None:
         metrics = run_throughput_benchmark(loads=120, batch_size=30)

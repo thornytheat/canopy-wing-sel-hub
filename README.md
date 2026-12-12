@@ -26,7 +26,7 @@ PYTHONPATH=src python3 -m canopy_wing_sel serve --host 127.0.0.1 --port 18564 --
 - `chute_fold`：对多空域分片执行规范排序与精确有理数锚点平移二阶矩归约，保证单条流式、微批、全批、乱序与跨空域分片合并五种路径结果一致，并在 `1e9 + delta` 大基线偏移下避免相消误差。
 - `gust_fence`：识别测风仪瞬时尖峰与剧烈风切变并进行降权或隔离，同时保留资深竞速小面积高翼载长尾跳伞员样本，输出放行边界裁决。
 - `wing_ranker`：按安全规则代次锁定精排权重，在规则代次切换时强制清空待提交梯度累积缓冲，执行范数裁剪步进与确定性候选伞型排序打分。
-- `rigging_store`：基于 SQLite WAL 持久化安全规则版本、批次幂等去重回执、精排权重快照与乐观锁校验，并支持迟到空域分片撤回回滚。
+- `rigging_store`：基于 SQLite WAL 持久化安全规则版本、批次幂等去重回执、精排权重快照与乐观锁校验；支持未收齐批次的分片组装与收齐后原子结账，以及迟到空域分片撤回回滚。
 - `flare_replay`：执行批前/批后候选排序一致性与分数残差对账、五态数值等价对拍以及吞吐/P95/内存基准评估。
 
 ## HTTP 诊断与选配接口
@@ -35,7 +35,7 @@ PYTHONPATH=src python3 -m canopy_wing_sel serve --host 127.0.0.1 --port 18564 --
 
 - `GET /healthz`：健康检查与当前激活安全规则代次。
 - `GET /routes`：列出当前注册的 HTTP 端点清单。
-- `POST /dropzone/canopies/rank`：提交多空域探空与候选主伞批次，返回精排列表、安全放行裁决与幂等回执。
+- `POST /dropzone/canopies/rank`：提交多空域探空与候选主伞批次，返回精排列表、安全放行裁决与幂等回执；同一轮测风可按分片分次送达，收齐后立即结账，迟到分片与重启续跑的结果与整批一致。
 - `GET /dropzone/rigging`：查询当前持久化规则、权重快照与近期批次/分片账本摘要。
 - `POST /dropzone/shards/retract`：按空域分片编号执行迟到异常分片撤回并恢复上一有效快照。
 - `POST /dropzone/rules`：按乐观锁版本升级或登记新的安全放行规则代次。
